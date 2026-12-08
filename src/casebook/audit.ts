@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { Lexicon } from '../text/lexicon.js';
 import type { Claim, Extraction } from '../claims/model.js';
 import { extract } from '../claims/extract.js';
@@ -6,6 +5,11 @@ import { compare } from '../compare/evidence.js';
 import type { Comparison, Relation } from '../compare/evidence.js';
 import { outputFormat } from '../io/schema.js';
 import type { BatchItem, DictionaryData } from '../io/schema.js';
+import { digest, fingerprintDictionary } from './fingerprint.js';
+import { mergeCaseContext } from './context.js';
+import type { UsageContext } from '../text/senses.js';
+
+export { digest, fingerprintDictionary };
 
 export type Decision = 'consistent' | 'review' | 'mismatch';
 export type FindingTotals = Record<Relation, number>;
@@ -19,34 +23,16 @@ export interface AuditReport {
     listingDigest: string;
     certificateDigest: string;
     dictionaryDigest: string;
+    sourceId?: string;
+    context: UsageContext;
+    certificateContext?: UsageContext;
+    samples: Array<UsageContext>;
   };
   listing: Extraction;
   certificate: Extraction;
   comparisons: Comparison[];
   totals: FindingTotals;
   decision: Decision;
-}
-
-export function digest(value: string | Buffer): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonical);
-  }
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value)
-      .sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => [key, canonical(value)]));
-  }
-  return value;
-}
-
-export function fingerprintDictionary(dictionary: DictionaryData): string {
-  const entries = dictionary.entries.map((entry) => ({
-    ...entry, aliases: [...new Set(entry.aliases)].sort()
-  })).sort((left, right) => left.code.localeCompare(right.code));
-  return digest(JSON.stringify(canonical({ revision: dictionary.revision, entries })));
 }
 
 export function totalsFor(comparisons: Comparison[]): FindingTotals {
@@ -71,14 +57,21 @@ export class Auditor {
   private readonly lexicon: Lexicon;
   readonly dictionaryDigest: string;
 
-  constructor(dictionary: DictionaryData) {
-    this.lexicon = new Lexicon(dictionary.revision, dictionary.entries);
-    this.dictionaryDigest = fingerprintDictionary(dictionary);
+  constructor(private readonly dictionary_: DictionaryData) {
+    this.lexicon = new Lexicon(dictionary_.revision, dictionary_.entries, dictionary_.senses ?? []);
+    this.dictionaryDigest = fingerprintDictionary(dictionary_);
   }
 
   audit(input: BatchItem): AuditReport {
-    const listing = extract('listing', input.listing, this.lexicon);
-    const certificate = extract('certificate', input.certificate, this.lexicon);
+    const resolved = mergeCaseContext(this.dictionary_, input);
+    const listing = extract('listing', input.listing, this.lexicon,
+      { ...resolved.context, applied: [] });
+    // A certificate may carry its own wording, including text quoted from a
+    // different market or era; its sense choice uses that context, never the
+    // seller's, and quoted wording stays a quotation rather than an assertion.
+    const certificateContext = mergeCaseContext(this.dictionary_, input, 'certificate');
+    const certificate = extract('certificate', input.certificate, this.lexicon,
+      { ...certificateContext.context, applied: [] });
     const comparisons = compare(listing, certificate, this.lexicon);
     const totals = totalsFor(comparisons);
     return {
@@ -87,7 +80,9 @@ export class Auditor {
       input: {
         listingVersion: input.listingVersion, certificateVersion: input.certificateVersion,
         listingDigest: digest(input.listing), certificateDigest: digest(input.certificate),
-        dictionaryDigest: this.dictionaryDigest
+        dictionaryDigest: this.dictionaryDigest, context: resolved.context, samples: resolved.samples,
+        ...(resolved.sourceId === undefined ? {} : { sourceId: resolved.sourceId }),
+        ...(input.certificateContext === undefined ? {} : { certificateContext: certificateContext.context })
       },
       listing, certificate, comparisons, totals,
       decision: decide(totals, listing, certificate)
@@ -114,6 +109,34 @@ export function verifyEvidence(report: AuditReport, input: BatchItem): void {
     report.input.certificateVersion !== input.certificateVersion ||
     report.input.listingDigest !== digest(input.listing) || report.input.certificateDigest !== digest(input.certificate)) {
     throw new Error('校验时提供的文案与证书版本不同');
+  }
+  const explicit = ['region','period','channel'].filter((field) =>
+    input[field as 'region' | 'period' | 'channel'] !== undefined);
+  if (explicit.length && report.input.sourceId !== undefined) {
+    throw new Error('来源语境与来源编号不能同时生效');
+  }
+  if (report.input.sourceId !== undefined && report.input.sourceId !== input.sourceId) {
+    throw new Error('报告使用的来源与待核对件不一致');
+  }
+  const samples = (input.samples ?? []).map((sample) =>
+    (sample.region === undefined ? {} : { region: sample.region }));
+  if (!Array.isArray(report.input.samples) || JSON.stringify(report.input.samples) !== JSON.stringify(samples)) {
+    throw new Error('样品产地语境与报告不一致');
+  }
+  const own: UsageContext = {};
+  for (const field of ['region','period','channel'] as const) {
+    if (input[field] !== undefined) {
+      own[field] = input[field];
+    }
+  }
+  const fromCase = report.input.sourceId === undefined;
+  for (const field of ['region','period','channel'] as const) {
+    if (fromCase && !explicit.includes(field) && report.input.context[field] !== undefined) {
+      throw new Error('报告使用了待核对件未提供的来源语境');
+    }
+    if (own[field] !== undefined && report.input.context[field] !== own[field]) {
+      throw new Error('来源语境与报告不一致');
+    }
   }
   validateSpans(input.listing, report.listing.claims);
   validateSpans(input.certificate, report.certificate.claims);

@@ -1,4 +1,6 @@
 import { canonical } from './source.js';
+import { senseUses } from './senses.js';
+import type { ContextField, SenseRecord, SenseUse, UsageContext } from './senses.js';
 
 export const kinds = ['part', 'material', 'treatment', 'origin', 'appearance'] as const;
 export type LexicalKind = typeof kinds[number];
@@ -17,6 +19,14 @@ export interface Term {
   start: number;
   end: number;
   candidates: string[];
+  /** Registered senses actually chosen for this spelling in the enclosing context. */
+  senses?: SenseUse[];
+  /** Spellings that stayed unimplemented because no sense applies here. */
+  unresolved?: string[];
+  /** Context dimensions the sense choice depended on. */
+  matched?: ContextField[];
+  /** True when the term matched a registered entry but no sense applies in this context. */
+  fallback?: boolean;
 }
 
 interface Node {
@@ -40,8 +50,9 @@ function hasBoundary(text: string, alias: string, start: number, end: number): b
 export class Lexicon {
   private readonly root = newNode();
   private readonly byCode = new Map<string, Entry>();
+  private readonly sensesByAlias: Map<string, SenseRecord[]>;
 
-  constructor(readonly revision: string, entries: Entry[]) {
+  constructor(readonly revision: string, entries: Entry[], senses: SenseRecord[] = []) {
     if (!codePattern.test(revision) || entries.length === 0 || entries.length > 4000) {
       throw new Error('词表版本或条目数量无效');
     }
@@ -56,6 +67,21 @@ export class Lexicon {
       for (const raw of new Set(entry.aliases.map(canonical))) {
         this.insert(raw, entry);
       }
+    }
+    this.sensesByAlias = new Map();
+    for (const sense of senses) {
+      const entry = this.byCode.get(sense.code);
+      if (sense.status === 'retracted') {
+        continue;
+      }
+      if (!entry || entry.kind === 'part' ||
+        ![...new Set(entry.aliases.map(canonical))].includes(canonical(sense.alias))) {
+        throw new Error('地方释义没有指向该别名的非部件术语 ' + sense.id);
+      }
+      const key = canonical(sense.alias);
+      const list = this.sensesByAlias.get(key) ?? [];
+      list.push(sense);
+      this.sensesByAlias.set(key, list);
     }
     for (const entry of entries) {
       if (entry.parent === undefined) {
@@ -108,11 +134,11 @@ export class Lexicon {
     return actual === stated || this.ancestors(actual).includes(stated);
   }
 
-  scan(text: string, start = 0, end = text.length): Term[] {
+  scan(text: string, start = 0, end = text.length, context: UsageContext = {}): Term[] {
     const found: Term[] = [];
     let offset = start;
     while (offset < end) {
-      const match = this.longest(text, offset, end);
+      const match = this.longest(text, offset, end, context);
       if (match) {
         found.push(match);
         offset = match.end;
@@ -123,19 +149,29 @@ export class Lexicon {
     return found;
   }
 
-  private longest(text: string, start: number, end: number): Term | undefined {
+  private longest(text: string, start: number, end: number, context: UsageContext): Term | undefined {
     let node: Node | undefined = this.root;
     let match: Term | undefined;
     for (let cursor = start; cursor < end && node; cursor += 1) {
       node = node.children.get(text[cursor]);
       if (node?.entries.length && hasBoundary(text, text.slice(start, cursor + 1), start, cursor + 1)) {
+        const alias = text.slice(start, cursor + 1);
         const candidates = node.entries.map((entry) => entry.code).sort();
+        const resolved = this.sensesByAlias.size
+          ? senseUses(alias, candidates, context, this.sensesByAlias.get(alias) ?? [])
+          : undefined;
         match = {
           kind: node.entries[0].kind,
-          code: candidates[0],
-          candidates,
+          code: resolved ? resolved.candidates[0] ?? '' : candidates[0],
+          candidates: resolved ? resolved.candidates : candidates,
           start,
-          end: cursor + 1
+          end: cursor + 1,
+          ...(resolved && !resolved.fallback ? {
+            senses: resolved.uses, unresolved: [], matched: resolved.matchedBy, fallback: false
+          } : {}),
+          ...(resolved && resolved.fallback ? {
+            senses: [], unresolved: resolved.rawCandidates, matched: [], fallback: true
+          } : {})
         };
       }
     }

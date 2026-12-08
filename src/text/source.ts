@@ -4,6 +4,8 @@ export interface Span {
   text: string;
 }
 
+import type { UsageContext } from './senses.js';
+
 interface Origin {
   start: number;
   end: number;
@@ -36,6 +38,8 @@ function folded(grapheme: string): string {
 export class Source {
   readonly value: string;
   private readonly origins: Origin[];
+  /** Interpretation context attached by the extractor; never taken from sample-origin fields. */
+  context: UsageContext = {};
 
   constructor(readonly original: string) {
     const value: string[] = [];

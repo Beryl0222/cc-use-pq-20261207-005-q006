@@ -3,7 +3,20 @@ import type { Entry, Term } from './lexicon.js';
 import { canonical, Source } from './source.js';
 import type { Span } from './source.js';
 import { split } from './segments.js';
+import { mergedContext } from './senses.js';
+import type { UsageContext } from './senses.js';
 import type { BatchItem, DictionaryData } from '../io/schema.js';
+
+function contexts(
+  item: BatchItem, dictionary: DictionaryData, side: 'listing' | 'certificate' = 'listing'
+): UsageContext {
+  const base = item.region === undefined && item.period === undefined && item.channel === undefined
+    ? mergedContext((dictionary.sources ?? []).find((entry) => entry.id === (item.sourceId ?? item.caseId)))
+    : mergedContext({ region: item.region, period: item.period, channel: item.channel });
+  return side === 'certificate' && item.certificateContext
+    ? { ...base, ...mergedContext(item.certificateContext) }
+    : base;
+}
 
 interface Usage {
   caseId: string;
@@ -94,15 +107,25 @@ function isLabelMatch(label: string, term: Term): boolean {
 }
 
 export function vocabularyHealth(items: BatchItem[], dictionary: DictionaryData) {
-  const lexicon = new Lexicon(dictionary.revision, dictionary.entries);
+  const lexicon = new Lexicon(dictionary.revision, dictionary.entries, dictionary.senses ?? []);
   const aliases = aliasCatalogue(dictionary.entries);
   const coverage = new Map<string, LabelCoverage>();
+  const unresolvedSenses: Array<{ caseId: string; side: Usage['side']; span: Span; alias: string }> = [];
   for (const item of items) {
     for (const side of ['listing', 'certificate'] as const) {
+      const context = contexts(item, dictionary, side);
       const source = new Source(item[side]);
       for (const segment of split(source.value).segments) {
-        const terms = lexicon.scan(source.value, segment.start, segment.end);
+        const terms = lexicon.scan(source.value, segment.start, segment.end, context);
         uses(source, terms, aliases, item.caseId, side);
+        for (const term of terms) {
+          if (term.fallback && unresolvedSenses.length < 50) {
+            unresolvedSenses.push({
+              caseId: item.caseId, side,
+              span: source.span(term.start, term.end), alias: source.value.slice(term.start, term.end)
+            });
+          }
+        }
         for (const field of labelRanges(source.value, segment.start, segment.end)) {
           const row = coverage.get(field.label) ?? {
             label: field.label, recognized: 0, unresolved: 0, examples: []
@@ -130,6 +153,45 @@ export function vocabularyHealth(items: BatchItem[], dictionary: DictionaryData)
       .sort((a, b) => b.usageCount - a.usageCount || a.alias.localeCompare(b.alias)),
     shadowed: [...aliases.values()].filter((row) => row.hiddenBy.length && row.usageCount === 0)
       .map((row) => ({ alias: row.alias, codes: row.codes, hiddenBy: row.hiddenBy })),
-    unused: [...aliases.values()].filter((row) => row.usageCount === 0).length
+    unresolvedSenses,
+    unused: [...aliases.values()].filter((row) => row.usageCount === 0).length,
+    senses: senseHealth(items, dictionary)
   };
+}
+
+function senseHealth(items: BatchItem[], dictionary: DictionaryData) {
+  const senses = dictionary.senses ?? [];
+  const lexicon = new Lexicon(dictionary.revision, dictionary.entries, senses);
+  const usage = new Map<string, { usageCount: number; examples: Array<{ caseId: string; side: Usage['side']; span: Span }> }>();
+  for (const sense of senses) {
+    usage.set(sense.id, { usageCount: 0, examples: [] });
+  }
+  for (const item of items) {
+    for (const side of ['listing', 'certificate'] as const) {
+      const context = contexts(item, dictionary, side);
+      const source = new Source(item[side]);
+      for (const segment of split(source.value).segments) {
+        for (const term of lexicon.scan(source.value, segment.start, segment.end, context)) {
+          for (const use of term.senses ?? []) {
+            const row = usage.get(use.senseId);
+            if (!row) {
+              continue;
+            }
+            row.usageCount += 1;
+            if (row.examples.length < 3) {
+              row.examples.push({ caseId: item.caseId, side,
+                span: source.span(term.start, term.end) });
+            }
+          }
+        }
+      }
+    }
+  }
+  return senses.map((sense) => ({
+    id: sense.id, alias: sense.alias, code: sense.code, status: sense.status,
+    region: sense.region, period: sense.period, channel: sense.channel,
+    usageCount: usage.get(sense.id)?.usageCount ?? 0,
+    evidence: sense.evidence.length,
+    examples: usage.get(sense.id)?.examples ?? []
+  })).sort((a, b) => b.usageCount - a.usageCount || a.id.localeCompare(b.id));
 }

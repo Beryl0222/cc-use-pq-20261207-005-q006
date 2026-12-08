@@ -3,6 +3,12 @@ import type { Lexicon } from '../text/lexicon.js';
 import { contained, disjoint, joinRanges } from './ranges.js';
 
 export type Relation = 'supported' | 'contradicted' | 'inconclusive' | 'unasserted';
+export interface Branch {
+  value: string;
+  result: Exclude<Relation, 'unasserted'>;
+  reason: string;
+  evidence: string[];
+}
 export interface Comparison {
   claimId: string;
   part: string | null;
@@ -10,6 +16,10 @@ export interface Comparison {
   result: Relation;
   evidence: string[];
   reason: string;
+  /** One entry per interpretation when a spelling has more than one usable reading. */
+  interpretations?: Branch[];
+  /** Whether every interpretation led to the same definite result. */
+  agreement?: 'unanimous' | 'mixed' | 'indeterminate';
 }
 
 type Directed = Exclude<Relation, 'unasserted'>;
@@ -113,7 +123,7 @@ function compareQuantitySet(subject: Claim, candidates: Claim[]): Proof | undefi
   return quantitative(subject, { ...numerical[0], range: combined });
 }
 
-function assess(subject: Claim, candidates: Claim[], dictionary: Lexicon): Comparison {
+function compareSet(subject: Claim, candidates: Claim[], dictionary: Lexicon): ODResult {
   const base = { claimId: subject.id, part: subject.part, feature: subject.feature };
   if (!active(subject)) {
     return { ...base, result: 'unasserted', reason: '原文为引用或不确定陈述', evidence: [] };
@@ -149,6 +159,57 @@ function assess(subject: Claim, candidates: Claim[], dictionary: Lexicon): Compa
   return { ...base, result: relevant[0].proof.relation,
     reason: [...new Set(relevant.map((item) => item.proof.rule))].join('；'),
     evidence: relevant.map((item) => item.id) };
+}
+
+type ODResult = Comparison;
+
+function definite(relation: Relation): relation is 'supported' | 'contradicted' {
+  return relation === 'supported' || relation === 'contradicted';
+}
+
+/**
+ * Several readings of the same spelling stay separate: each value is checked on
+ * its own so an editor can see which reading would be supported and which would
+ * conflict. A definite verdict is only issued when every reading agrees.
+ */
+function decideReadings(readings: Branch[], base: Pick<Comparison, 'claimId' | 'part' | 'feature'>): Comparison {
+  const describe = readings.map((row) =>
+    '“' + row.value + '”' + (row.result === 'supported' ? '会得到支持' :
+      row.result === 'contradicted' ? '会与结论冲突' : '仍无法确定') + '（' + row.reason + '）').join('；');
+  const evidence = [...new Set(readings.flatMap((row) => row.evidence))];
+  const agreed = readings.every((row) => row.result === readings[0].result) && definite(readings[0].result);
+  const corroborated = readings.every((row) => row.evidence.length > 0);
+  if (agreed && readings[0].result === 'supported' && corroborated) {
+    return { ...base, result: 'supported', reason: '各解释均得到支持：' + describe,
+      evidence, interpretations: readings, agreement: 'unanimous' };
+  }
+  if (agreed && readings[0].result === 'contradicted') {
+    return { ...base, result: 'contradicted', reason: '各解释均与结论冲突：' + describe,
+      evidence, interpretations: readings, agreement: 'unanimous' };
+  }
+  return {
+    ...base, result: 'inconclusive',
+    reason: (agreed ? '各解释结论一致但缺少可用证据，不能给出确定结论：' :
+      '解释之间结论不一致，不能给出确定结论：') + describe,
+    evidence, interpretations: readings,
+    agreement: agreed ? 'unanimous' : readings.every((row) => !definite(row.result)) ?
+      'indeterminate' : 'mixed'
+  };
+}
+
+function assess(subject: Claim, candidates: Claim[], dictionary: Lexicon): Comparison {
+  const base = { claimId: subject.id, part: subject.part, feature: subject.feature };
+  if (active(subject) && subject.part !== null && subject.values.length > 1 && subject.ambiguous) {
+    const readings = subject.values.map((value) => {
+      const single: Claim = { ...subject, values: [value], ambiguous: undefined };
+      const outcome = compareSet(single, candidates, dictionary);
+      return {
+        value, result: outcome.result as Branch['result'], reason: outcome.reason, evidence: outcome.evidence
+      };
+    }).sort((a, b) => a.value.localeCompare(b.value));
+    return decideReadings(readings, base);
+  }
+  return compareSet(subject, candidates, dictionary);
 }
 
 export function compare(listing: Extraction, certificate: Extraction, lexicon: Lexicon): Comparison[] {

@@ -1,16 +1,17 @@
 import { collectPacket, readPacket } from '../casebook/dossier.js';
-import { regression } from '../casebook/regression.js';
+import { impact } from '../casebook/regression.js';
 import { reviewQueue } from '../casebook/summary.js';
 import { vocabularyHealth } from '../text/vocabulary.js';
 import { Auditor, verifyEvidence } from '../casebook/audit.js';
 import type { AuditReport, FindingTotals } from '../casebook/audit.js';
+import { mergeCaseContext } from '../casebook/context.js';
 import { annotation, score } from '../casebook/annotations.js';
 import { PassageIndex } from '../casebook/retrieval.js';
 import type { SearchFilter } from '../casebook/retrieval.js';
 import { applyReview, readReview } from '../casebook/review.js';
 import { Lexicon } from '../text/lexicon.js';
 import { batchItem, dictionary } from './schema.js';
-import type { BatchItem } from './schema.js';
+import type { BatchItem, DictionaryData } from './schema.js';
 import { asLines, enforceDistinct, fileJson, fileRows } from './documents.js';
 import type { FileRows } from './documents.js';
 
@@ -97,8 +98,12 @@ export async function searchBatch(
 ): Promise<string> {
   const data = dictionary(await fileJson(dictionaryPath));
   const found = new PassageIndex(noInputErrors(await cases(path), '核对件'),
-    new Lexicon(data.revision, data.entries)).search(query, filter);
-  return JSON.stringify({ dictionaryRevision: data.revision, hits: found }, null, 2) + '\n';
+    new Lexicon(data.revision, data.entries, data.senses ?? []),
+    (item, side) => mergeCaseContext(data, item, side).context).search(query, filter);
+  if (filter.sense !== undefined && !data.entries.some((entry) => entry.code === filter.sense)) {
+    throw new Error('检索指定的释义术语不在词表内：' + filter.sense);
+  }
+  return JSON.stringify({ dictionaryRevision: data.revision, query, hits: found }, null, 2) + '\n';
 }
 
 export async function reviewBatch(path: string, dictionaryPath: string, reviewPath: string): Promise<string> {
@@ -130,11 +135,10 @@ export async function coverageBatch(path: string, dictionaryPath: string): Promi
 }
 
 export async function regressionBatch(path: string, dictionaryPath: string, previous: string): Promise<string> {
-  const before = await audited(path,previous);
-  const after = await audited(path,dictionaryPath);
-  noInputErrors(before.input,'旧词表核对件');
-  noInputErrors(after.input,'新词表核对件');
-  return JSON.stringify(regression(before.reports,after.reports),null,2) + '\n';
+  const before: DictionaryData = dictionary(await fileJson(previous));
+  const after: DictionaryData = dictionary(await fileJson(dictionaryPath));
+  const items = noInputErrors(await cases(path), '核对件');
+  return JSON.stringify(impact(before, after, items), null, 2) + '\n';
 }
 
 export async function explainBatch(path: string, dictionaryPath: string, caseId: string, claim?: string): Promise<string> {

@@ -16,6 +16,10 @@ interface Arguments {
   side?: 'listing' | 'certificate';
   caseId?: string;
   limit: number;
+  sense?: string;
+  region?: string;
+  period?: string;
+  channel?: string;
 }
 
 function parse(argv: string[]): Arguments | undefined {
@@ -28,7 +32,8 @@ function parse(argv: string[]): Arguments | undefined {
     options: {
       dictionary: { type: 'string' }, input: { type: 'string' }, output: { type: 'string' },
       labels: { type: 'string' }, previous: { type: 'string' }, reviews: { type: 'string' }, query: { type: 'string' },
-      case: { type: 'string' }, claim: { type: 'string' }, side: { type: 'string' }, limit: { type: 'string' }
+      case: { type: 'string' }, claim: { type: 'string' }, side: { type: 'string' }, limit: { type: 'string' },
+      sense: { type: 'string' }, region: { type: 'string' }, period: { type: 'string' }, channel: { type: 'string' }
     }
   });
   if (args.positionals.length !== 1) {
@@ -48,7 +53,7 @@ function parse(argv: string[]): Arguments | undefined {
     regression: { accept: ['previous'], require: ['previous'] },
     evaluate: { accept: ['labels'], require: ['labels'] },
     review: { accept: ['reviews'], require: ['reviews'] },
-    search: { accept: ['query','case','side','limit'], require: ['query'] }
+    search: { accept: ['query','case','side','limit','sense','region','period','channel'], require: ['query'] }
   };
   const policy = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
   if (!policy || [...extra].some((key) => !policy.accept.includes(key)) ||
@@ -65,7 +70,8 @@ function parse(argv: string[]): Arguments | undefined {
   return {
     command, dictionary: options.dictionary, input: options.input, output: options.output,
     labels: options.labels, reviews: options.reviews, previous: options.previous, side, query: options.query,
-    caseId: options.case, claim: options.claim, limit: Number(options.limit ?? '10')
+    caseId: options.case, claim: options.claim, limit: Number(options.limit ?? '10'),
+    sense: options.sense, region: options.region, period: options.period, channel: options.channel
   };
 }
 
@@ -77,7 +83,8 @@ function help(): string {
     'coverage    查词表重义、选词覆盖和标注缺口',
     'queue       按业务冲突类型输出人工待复核的原文',
     'regression  使用 --previous 比较同一材料的词表版本',
-    'search      使用 --query 查询原文片段，可限定 --case 和 --side',
+    'search      使用 --query 查询原文片段，可限定 --case、--side、--sense 及 --region/--period/--channel',
+    '            省略 --sense 时按原词命中；指定 --sense 只取该释义实际落入的文本',
     'evaluate    使用 --labels 对照绑定文档版本的人工标注',
     'review      使用 --reviews 按机器报告版本复核声明',
     '提供 --output 时原子写出，否则输出到标准输出'
@@ -98,7 +105,8 @@ async function execute(args: Arguments): Promise<string> {
       return regressionBatch(args.input,args.dictionary,args.previous!);
     case 'search':
       return searchBatch(args.input,args.dictionary,args.query!,
-        { caseId: args.caseId, side: args.side, limit: args.limit });
+        { caseId: args.caseId, side: args.side, limit: args.limit,
+          sense: args.sense, region: args.region, period: args.period, channel: args.channel });
     case 'review':
       return reviewBatch(args.input,args.dictionary,args.reviews!);
     case 'evaluate':

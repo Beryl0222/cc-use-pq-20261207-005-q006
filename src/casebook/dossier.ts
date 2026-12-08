@@ -16,6 +16,9 @@ interface Reference {
   clause: Span;
   scope?: Span;
   cue?: Span;
+  senses?: Claim['senses'];
+  unresolved?: Claim['unresolved'];
+  matchedBy?: Claim['matched'];
 }
 
 interface DocumentCopy {
@@ -31,12 +34,20 @@ interface Packet {
   originReport: string;
   status: AuditReport['decision'];
   documents: { listing: DocumentCopy; certificate: DocumentCopy };
+  context: AuditReport['input']['context'];
+  certificateContext?: AuditReport['input']['certificateContext'];
+  sourceId?: string;
+  samples: AuditReport['input']['samples'];
   references: Reference[];
   verdicts: Array<{
     claimId: string;
     relation: Relation;
     evidence: string[];
     explanation: string;
+    interpretations?: AuditReport['comparisons'][number]['interpretations'];
+    agreement?: AuditReport['comparisons'][number]['agreement'];
+    /** Which senses were used, and which context fields the choice depended on. */
+    contextUsed?: { senses: string[]; matched: string[] };
   }>;
 }
 
@@ -50,7 +61,10 @@ function reference(side: Reference['side'], claim: Claim): Reference {
     matched: claim.span,
     clause: claim.clause,
     scope: claim.scope,
-    cue: claim.cue
+    cue: claim.cue,
+    senses: claim.senses,
+    unresolved: claim.unresolved,
+    matchedBy: claim.matched
   };
 }
 
@@ -145,13 +159,29 @@ export function collectPacket(report: AuditReport, input: BatchItem): Packet {
     originReport:reportDigest(report),
     status:report.decision,
     documents,
+    context:report.input.context,
+    ...(report.input.certificateContext === undefined
+      ? {} : { certificateContext: report.input.certificateContext }),
+    samples:report.input.samples,
+    ...(report.input.sourceId === undefined ? {} : { sourceId: report.input.sourceId }),
     references:[
       ...report.listing.claims.map((claim) => reference('listing',claim)),
       ...report.certificate.claims.map((claim) => reference('certificate',claim))
     ],
-    verdicts:report.comparisons.map((row) => ({
-      claimId:row.claimId, relation:row.result, evidence:[...row.evidence], explanation:row.reason
-    }))
+    verdicts:report.comparisons.map((row, index) => {
+      const claim = report.listing.claims[index];
+      return {
+        claimId:row.claimId, relation:row.result, evidence:[...row.evidence], explanation:row.reason,
+        ...(row.interpretations === undefined ? {} : { interpretations: row.interpretations }),
+        ...(row.agreement === undefined ? {} : { agreement: row.agreement }),
+        ...(claim?.matched === undefined ? {} : {
+          contextUsed: {
+            senses: (claim.senses ?? []).map((use) => use.senseId),
+            matched: claim.matched
+          }
+        })
+      };
+    })
   };
   inspectPacket(packet);
   return packet;

@@ -180,7 +180,7 @@ test('工作台绑定同一份合成材料，业务报告与标注和人工决�
   const coverage = JSON.parse(await coverageBatch(input,dictionaryPath));
   assert.equal(coverage.labels[0].recognized,2);
   const regression = JSON.parse(await regressionBatch(input,dictionaryPath,dictionaryPath));
-  assert.equal(regression.evidence.length,0);
+  assert.equal(regression.impacted.length,0);
   await writeFile(input,asLines([{...row,certificateVersion:'lab-7'}]));
   await assert.rejects(() => reviewBatch(input,dictionaryPath,reviews),/版本/);
   await assert.rejects(() => evaluateBatch(input,dictionaryPath,gold),/版本/);
